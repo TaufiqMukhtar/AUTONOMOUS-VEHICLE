@@ -1,0 +1,186 @@
+%% MSTA 3371: Hybrid Fuzzy-GA Robot Navigation
+% Description: Optimizes Fuzzy MF using GA. Shows Success Rate per Generation.
+clear; clc; close all;
+
+% --- GLOBAL VARIABLE FOR SUCCESS TRACKING ---
+% This allows us to share data between the simulation and the GA output
+global gen_results;
+gen_results = [];
+
+% --- 1. Environment & Config ---
+conf.mapType = 'complex'; % Requirement: Create at least two maps [cite: 26]
+conf.startPos = [2, 2];   
+conf.goalPos  = [18, 18]; 
+conf.sensorRange = 6.0;   
+conf.dt = 0.2;            
+
+% Create Map [cite: 25]
+mapGrid = generate_map(20, 20, conf.mapType);
+
+% --- 2. Genetic Algorithm Setup [cite: 30] ---
+% Variables: [Heading MF Width, Obstacle Threshold, Steering Gain]
+nVars = 3;
+lb = [0.1, 0.5, 0.5];  
+ub = [2.0, 5.0, 3.0];  
+
+% ADDED: 'OutputFcn' to print the success rate table
+options = optimoptions('ga', ...
+    'PopulationSize', 20, ... 
+    'MaxGenerations', 5, ... 
+    'Display', 'iter', ...
+    'PlotFcn', @gaplotbestf, ...
+    'OutputFcn', @ga_output_fcn); 
+
+fprintf('>>> Phase 1: High-Speed Optimization (Watching GA learn...)\n');
+
+% Run GA with a fast plot (no pause)
+fitnessFcn = @(vars) run_simulation(vars, mapGrid, conf, true, 0); 
+[bestVars, ~] = ga(fitnessFcn, nVars, [], [], [], [], lb, ub, [], options);
+
+% --- 3. Final Evaluation (Presentation Mode) [cite: 34, 41] ---
+fprintf('\n>>> Phase 2: Final Presentation Mode (Slow Motion)\n');
+figure(1); hold off;
+% Run final best result with a 0.05s pause for visibility
+run_simulation(bestVars, mapGrid, conf, true, 0.05);
+
+
+%% SIMULATION & FITNESS FUNCTION
+function cost = run_simulation(genes, map, conf, doPlot, delay)
+    % Import Global Variable
+    global gen_results;
+
+    % Create Fuzzy System [cite: 11, 30]
+    fis = mamfis('Name', 'NavControl');
+    fis = addInput(fis, [-pi pi], 'Name', 'HeadingErr');
+    fis = addMF(fis, 'HeadingErr', 'gaussmf', [genes(1) 0], 'Name', 'Zero');
+    fis = addMF(fis, 'HeadingErr', 'gaussmf', [genes(1) -pi/2], 'Name', 'Neg');
+    fis = addMF(fis, 'HeadingErr', 'gaussmf', [genes(1) pi/2], 'Name', 'Pos');
+
+    fis = addInput(fis, [0 conf.sensorRange], 'Name', 'ObsDist');
+    fis = addMF(fis, 'ObsDist', 'trapmf', [0 0 genes(2)/2 genes(2)], 'Name', 'Near');
+    fis = addMF(fis, 'ObsDist', 'trapmf', [genes(2)/2 genes(2) conf.sensorRange conf.sensorRange], 'Name', 'Far');
+
+    fis = addOutput(fis, [-2 2], 'Name', 'Steering');
+    fis = addMF(fis, 'Steering', 'trimf', [-2 -1 0], 'Name', 'Right');
+    fis = addMF(fis, 'Steering', 'trimf', [-0.5 0 0.5], 'Name', 'Straight');
+    fis = addMF(fis, 'Steering', 'trimf', [0 1 2], 'Name', 'Left');
+
+    % Rule Base [cite: 12]
+    ruleList = [1 2 2 1 1; 2 2 1 1 1; 3 2 3 1 1; 0 1 1 1 2];
+    fis = addRule(fis, ruleList);
+
+    % Start Simulation
+    pose = [conf.startPos(1), conf.startPos(2), 0]; 
+    max_steps = 600;
+    collision = false; reached = false;
+    path = pose(1:2);
+
+    if doPlot, figure(1); show_map(map, conf); hold on; end
+
+    for t = 1:max_steps
+        % Sensors 
+        dx = conf.goalPos(1) - pose(1); dy = conf.goalPos(2) - pose(2);
+        dist_to_goal = sqrt(dx^2 + dy^2);
+        heading_err = angdiff(pose(3), atan2(dy, dx));
+        obs_dist = get_lidar_reading(pose, map, conf.sensorRange);
+
+        % Controller [cite: 15]
+        steer = evalfis(fis, [heading_err, obs_dist]) * genes(3);
+        
+        % Movement [cite: 27]
+        v = 0.8; if obs_dist < 2.0, v = 0.4; end 
+        pose(1) = pose(1) + v * cos(pose(3)) * conf.dt;
+        pose(2) = pose(2) + v * sin(pose(3)) * conf.dt;
+        pose(3) = angdiff(0, pose(3) + steer * conf.dt);
+        path = [path; pose(1:2)];
+
+        % Checks [cite: 37]
+        mIdx = round(pose(1:2));
+        if mIdx(1)<1 || mIdx(1)>20 || mIdx(2)<1 || mIdx(2)>20 || map(mIdx(1),mIdx(2)) == 1
+            collision = true; break;
+        end
+        if dist_to_goal < 1.0, reached = true; break; end
+
+        % Visuals
+        if doPlot && mod(t, 2) == 0
+            plot(pose(1), pose(2), 'r.', 'MarkerSize', 10);
+            ray_end = pose(1:2) + [cos(pose(3)) sin(pose(3))] * obs_dist;
+            hRay = plot([pose(1) ray_end(1)], [pose(2) ray_end(2)], 'g-');
+            if delay > 0, pause(delay); end
+            delete(hRay); 
+            drawnow limitrate;
+        end
+    end
+
+    % Record Success/Fail for GA Stats
+    % Only track during optimization (when delay is 0)
+    if delay == 0
+        gen_results = [gen_results, reached];
+    end
+
+    % Fitness 
+    if collision, cost = 2000 + (max_steps - t);
+    elseif reached, cost = size(path,1) * 0.5;
+    else, cost = 1000 + dist_to_goal * 10;
+    end
+end
+
+%% CUSTOM OUTPUT FUNCTION (Calculates %)
+function [state, options, optchanged] = ga_output_fcn(options, state, flag)
+    global gen_results;
+    optchanged = false;
+    
+    % Only run this calculation at the end of each generation ('iter')
+    if strcmp(flag, 'iter')
+        if ~isempty(gen_results)
+            % Calculate percentage of robots that reached the goal
+            success_rate = (sum(gen_results) / length(gen_results)) * 100;
+            
+            % Print clearly to Command Window
+            fprintf('    -> Generation %d Success Rate: %.1f%%\n', state.Generation, success_rate);
+            
+            % Reset for the next generation
+            gen_results = [];
+        end
+    end
+end
+
+%% UTILITIES
+function d = angdiff(th1, th2), d = th2 - th1; d = mod(d + pi, 2*pi) - pi; end
+
+function dist = get_lidar_reading(pose, map, max_range)
+    dist = max_range;
+    for r = 0:0.4:max_range
+        cx = round(pose(1) + r*cos(pose(3))); cy = round(pose(2) + r*sin(pose(3)));
+        if cx<1 || cx>size(map,1) || cy<1 || cy>size(map,2) || map(cx,cy)==1
+            dist = r; break;
+        end
+    end
+end
+
+function map = generate_map(w, h, type)
+    map = zeros(w, h); 
+    % Borders
+    map(1,:) = 1; map(w,:) = 1; map(:,1) = 1; map(:,h) = 1;
+    
+    if strcmp(type, 'complex')
+        % --- NEW COMPLEX MAP: ZIG ZAG TRAIL ---
+        % Wall 1: Blocking the left side, gap at the TOP
+        map(7, 1:12) = 1; 
+        
+        % Wall 2: Blocking the right side, gap at the BOTTOM
+        map(14, 8:20) = 1; 
+        
+    else
+        % --- SIMPLE MAP: ONE BLOCK IN MIDDLE ---
+         map(8:12, 5:15) = 1; % Made it 2x2 so it's easier to see
+    end
+end
+
+function show_map(map, conf)
+    [r, c] = find(map);
+    plot(r, c, 'ks', 'MarkerFaceColor', [0.3 0.3 0.3]); hold on;
+    plot(conf.startPos(1), conf.startPos(2), 'go', 'MarkerSize', 12, 'LineWidth', 2);
+    plot(conf.goalPos(1), conf.goalPos(2), 'rx', 'MarkerSize', 12, 'LineWidth', 2);
+    axis([0 20 0 20]); grid on;
+end
